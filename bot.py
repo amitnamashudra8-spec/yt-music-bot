@@ -43,6 +43,9 @@ def extract_audio_url(youtube_url: str):
         "no_warnings": True,
         "noplaylist": True,
     }
+    if os.path.exists("cookies.txt"):
+        ydl_opts["cookiefile"] = "cookies.txt"
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(youtube_url, download=False)
         return info["url"], info.get("title", "YouTube Song")
@@ -161,6 +164,13 @@ async def gen_session_pass(client, message):
         )
     except Exception as e:
         await message.reply(f"Galat password ya error: {e}")
+
+
+@bot.on_message(filters.private & filters.document)
+async def save_cookies_doc(client, message):
+    if message.document and message.document.file_name and message.document.file_name.endswith(".txt"):
+        await message.download(file_name=os.path.abspath("cookies.txt"))
+        await message.reply("cookies.txt save ho gaya hai! Ab YouTube link bhej kar test karein.")
 
 
 @bot.on_message(filters.private & filters.text & ~filters.command(["start", "gen", "code", "pass"]))

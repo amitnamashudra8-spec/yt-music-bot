@@ -241,17 +241,16 @@ async def main():
     await site.start()
 
     await bot.start()
-    print("Main Bot start ho gaya!")
+    print("Main Bot start ho gaya!", flush=True)
 
     if assistant and call_py:
         await assistant.start()
         await call_py.start()
-        print("Assistant aur Voice Chat engine bhi start ho gaya!")
+        print("Assistant aur Voice Chat engine bhi start ho gaya!", flush=True)
 
     await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    loop = asyncio.get_event_loop()
     loop.run_until_complete(main())

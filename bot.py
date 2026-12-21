@@ -78,13 +78,19 @@ def clear_cache():
             pass
 
 
-def get_youtube_title(youtube_url: str, fallback_title: str = None):
-    clean_url = youtube_url
+def normalize_youtube_url(youtube_url: str):
     v_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", youtube_url)
     if v_match:
-        clean_url = f"https://www.youtube.com/watch?v={v_match.group(1)}"
+        return f"https://www.youtube.com/watch?v={v_match.group(1)}"
+    rd_match = re.search(r"list=RD(?:AMVM|MM|EM)?([A-Za-z0-9_-]{11})", youtube_url)
+    if rd_match:
+        return f"https://www.youtube.com/watch?v={rd_match.group(1)}"
+    return youtube_url
 
-    # 1. Try YouTube oEmbed
+
+def get_youtube_title(youtube_url: str, fallback_title: str = None):
+    clean_url = normalize_youtube_url(youtube_url)
+
     try:
         api = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(clean_url, safe="") + "&format=json"
         req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
@@ -95,7 +101,6 @@ def get_youtube_title(youtube_url: str, fallback_title: str = None):
     except Exception:
         pass
 
-    # 2. Try YouTube webpage HTML title
     try:
         req = urllib.request.Request(
             clean_url,
@@ -119,7 +124,6 @@ def get_youtube_title(youtube_url: str, fallback_title: str = None):
     except Exception:
         pass
 
-    # 3. Fallback to Telegram link preview title
     if fallback_title and fallback_title.lower() != "youtube":
         return fallback_title
     return None
@@ -185,6 +189,8 @@ def download_audio_item(item: dict):
         return download_from_soundcloud(val)
 
     is_youtube = ("youtube.com" in val) or ("youtu.be" in val)
+    target_url = normalize_youtube_url(val) if is_youtube else val
+
     ydl_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": os.path.join(CACHE_DIR, "song_%(id)s.%(ext)s"),
@@ -197,7 +203,7 @@ def download_audio_item(item: dict):
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(val, download=True)
+            info = ydl.extract_info(target_url, download=True)
             file_path = ydl.prepare_filename(info)
             return file_path, info.get("title", "Song")
     except Exception:
@@ -450,7 +456,9 @@ async def queue_tg_audio(client, message):
     current_chat["owner_id"] = message.chat.id
     if not call_py:
         return
-    media = message.audio or message.voice
+    media = getattr(message, "audio", None) or getattr(message, "voice", None)
+    if not media:
+        return
     title = getattr(media, "title", None) or getattr(media, "file_name", None) or "Telegram Audio"
     song_queue.append({"kind": "tg_audio", "value": media.file_id, "title": title})
     if current_chat.get("id") and not current_chat["playing"]:
@@ -549,7 +557,8 @@ async def play_or_add_cmd(client, message):
         return
 
     query = message.text.split(maxsplit=1)[1].strip()
-    preview_title = message.web_page.title if (message.web_page and getattr(message.web_page, "title", None)) else None
+    wp = getattr(message, "web_page", None)
+    preview_title = getattr(wp, "title", None) if wp else None
     urls = re.findall(r"(https?://\S+)", query)
     if urls:
         for u in urls:
@@ -577,7 +586,8 @@ async def private_links_handler(client, message):
         return
 
     text = message.text.strip()
-    preview_title = message.web_page.title if (message.web_page and getattr(message.web_page, "title", None)) else None
+    wp = getattr(message, "web_page", None)
+    preview_title = getattr(wp, "title", None) if wp else None
     tg_match = re.search(r"(https?://(?:t\.me|telegram\.me)/\S+)", text)
     all_urls = re.findall(r"(https?://\S+)", text)
     music_urls = [u for u in all_urls if "t.me/" not in u and "telegram.me/" not in u]

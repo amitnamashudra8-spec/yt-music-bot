@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import asyncio
 import urllib.request
@@ -77,15 +78,51 @@ def clear_cache():
             pass
 
 
-def get_youtube_title(youtube_url: str):
+def get_youtube_title(youtube_url: str, fallback_title: str = None):
+    clean_url = youtube_url
+    v_match = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", youtube_url)
+    if v_match:
+        clean_url = f"https://www.youtube.com/watch?v={v_match.group(1)}"
+
+    # 1. Try YouTube oEmbed
     try:
-        api = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(youtube_url, safe="") + "&format=json"
+        api = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(clean_url, safe="") + "&format=json"
         req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("title")
+            if data.get("title"):
+                return data["title"]
     except Exception:
-        return None
+        pass
+
+    # 2. Try YouTube webpage HTML title
+    try:
+        req = urllib.request.Request(
+            clean_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+        m = re.search(r'<meta\s+name="title"\s+content="([^"]+)"', page_html)
+        if not m:
+            m = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', page_html)
+        if not m:
+            m = re.search(r"<title>(.*?)</title>", page_html, re.DOTALL)
+        if m:
+            t = html.unescape(m.group(1)).strip()
+            t = re.sub(r"\s*-\s*YouTube$", "", t).strip()
+            if t and t.lower() != "youtube":
+                return t
+    except Exception:
+        pass
+
+    # 3. Fallback to Telegram link preview title
+    if fallback_title and fallback_title.lower() != "youtube":
+        return fallback_title
+    return None
 
 
 def clean_song_title(title: str):
@@ -147,7 +184,6 @@ def download_audio_item(item: dict):
     if kind == "search":
         return download_from_soundcloud(val)
 
-    # kind == "url"
     is_youtube = ("youtube.com" in val) or ("youtu.be" in val)
     ydl_opts = {
         "format": "bestaudio[ext=m4a]/bestaudio/best",
@@ -167,8 +203,7 @@ def download_audio_item(item: dict):
     except Exception:
         if not is_youtube:
             raise
-        # YouTube block hua toh automatic title nikal kar SoundCloud se download karega (bina cookies ke!)
-        yt_title = get_youtube_title(val)
+        yt_title = get_youtube_title(val, fallback_title=item.get("fallback_title"))
         if not yt_title:
             raise Exception("YouTube se song ka naam nahi mil paya, kripya seedha gaane ka naam likh kar bhejein!")
         cleaned = clean_song_title(yt_title)
@@ -234,6 +269,7 @@ async def play_next(chat_id: int, notify_chat_id: int = None):
                 except Exception:
                     pass
         except Exception as e:
+            print(f"Play error: {e}", flush=True)
             err_str = str(e)
             if "GroupCall" in err_str or "NOT_FOUND" in err_str.upper() or "VOICE_CHAT" in err_str.upper():
                 song_queue.insert(0, item)
@@ -505,14 +541,19 @@ async def play_or_add_cmd(client, message):
         current_chat["id"] = message.chat.id
 
     if len(message.command) < 2:
-        await message.reply("Use karein: `/play <link ya song ka naam>`")
+        if current_chat.get("id") and song_queue:
+            await message.reply("Play shuru kiya ja raha hai...")
+            await play_next(current_chat["id"], notify_chat_id=message.chat.id)
+        else:
+            await message.reply("Pehle song ka naam ya link bhejein, ya `/play <song ka naam>` likhein!")
         return
 
     query = message.text.split(maxsplit=1)[1].strip()
+    preview_title = message.web_page.title if (message.web_page and getattr(message.web_page, "title", None)) else None
     urls = re.findall(r"(https?://\S+)", query)
     if urls:
         for u in urls:
-            song_queue.append({"kind": "url", "value": u, "title": u})
+            song_queue.append({"kind": "url", "value": u, "title": preview_title or u, "fallback_title": preview_title})
         added = len(urls)
     else:
         song_queue.append({"kind": "search", "value": query, "title": query})
@@ -536,13 +577,14 @@ async def private_links_handler(client, message):
         return
 
     text = message.text.strip()
+    preview_title = message.web_page.title if (message.web_page and getattr(message.web_page, "title", None)) else None
     tg_match = re.search(r"(https?://(?:t\.me|telegram\.me)/\S+)", text)
     all_urls = re.findall(r"(https?://\S+)", text)
     music_urls = [u for u in all_urls if "t.me/" not in u and "telegram.me/" not in u]
 
     if music_urls:
         for u in music_urls:
-            song_queue.append({"kind": "url", "value": u, "title": u})
+            song_queue.append({"kind": "url", "value": u, "title": preview_title or u, "fallback_title": preview_title})
         if current_chat.get("id") and not current_chat["playing"]:
             await message.reply(f"{len(music_urls)} song add ho gaya! Play kiya ja raha hai...")
             await play_next(current_chat["id"], notify_chat_id=message.chat.id)

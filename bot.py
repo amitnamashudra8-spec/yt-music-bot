@@ -4,7 +4,8 @@ import asyncio
 from aiohttp import web
 import yt_dlp
 from pyrogram import Client, filters
-from pyrogram.errors import SessionPasswordNeeded
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.errors import SessionPasswordNeeded, UserAlreadyParticipant
 from pytgcalls import PyTgCalls
 from pytgcalls.types import MediaStream, AudioQuality
 
@@ -12,6 +13,9 @@ API_ID = int(os.environ.get("API_ID"))
 API_HASH = os.environ.get("API_HASH")
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
+
+CACHE_DIR = "/tmp/music_cache"
+os.makedirs(CACHE_DIR, exist_ok=True)
 
 bot = Client(
     "MusicBot",
@@ -32,13 +36,49 @@ if STRING_SESSION:
     )
     call_py = PyTgCalls(assistant)
 
-saved_song = {"url": None}
+song_queue = []
+current_chat = {
+    "id": None,
+    "title": None,
+    "playing": False,
+    "current_title": None,
+    "owner_id": None,
+}
 login_states = {}
+play_lock = asyncio.Lock()
 
 
-def extract_audio_url(youtube_url: str):
+def control_buttons():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Play", callback_data="cb_play"),
+            InlineKeyboardButton("Next / Change", callback_data="cb_skip"),
+        ],
+        [
+            InlineKeyboardButton("Stop / Off", callback_data="cb_stop"),
+            InlineKeyboardButton("Queue List", callback_data="cb_queue"),
+        ],
+        [
+            InlineKeyboardButton("Clear Queue", callback_data="cb_clear"),
+        ],
+    ])
+
+
+def clear_cache():
+    for fname in os.listdir(CACHE_DIR):
+        fpath = os.path.join(CACHE_DIR, fname)
+        try:
+            if os.path.isfile(fpath):
+                os.remove(fpath)
+        except Exception:
+            pass
+
+
+def download_audio(youtube_url: str):
+    clear_cache()
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": os.path.join(CACHE_DIR, "song_%(id)s.%(ext)s"),
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
@@ -47,25 +87,141 @@ def extract_audio_url(youtube_url: str):
         ydl_opts["cookiefile"] = "cookies.txt"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(youtube_url, download=False)
-        return info["url"], info.get("title", "YouTube Song")
+        info = ydl.extract_info(youtube_url, download=True)
+        file_path = ydl.prepare_filename(info)
+        return file_path, info.get("title", "YouTube Song")
 
 
-async def play_in_vc(chat_id: int, youtube_url: str):
-    audio_url, title = await asyncio.to_thread(extract_audio_url, youtube_url)
-    await call_py.play(
-        chat_id,
-        MediaStream(
-            audio_url,
-            audio_parameters=AudioQuality.HIGH,
-            video_flags=MediaStream.Flags.IGNORE,
-        ),
-    )
-    return title
+async def notify_owner(text: str, buttons=False):
+    oid = current_chat.get("owner_id")
+    if oid:
+        try:
+            await bot.send_message(
+                oid,
+                text,
+                reply_markup=control_buttons() if buttons else None,
+            )
+        except Exception:
+            pass
+
+
+async def play_next(chat_id: int, notify_chat_id: int = None):
+    async with play_lock:
+        if not call_py:
+            return
+        if not song_queue:
+            current_chat["playing"] = False
+            current_chat["current_title"] = None
+            try:
+                await call_py.leave_call(chat_id)
+            except Exception:
+                pass
+            target = notify_chat_id or current_chat.get("owner_id")
+            if target:
+                try:
+                    await bot.send_message(
+                        target,
+                        "Queue ke saare songs khatam ho gaye! Naye songs add karne ke liye YouTube links bhejein.",
+                        reply_markup=control_buttons(),
+                    )
+                except Exception:
+                    pass
+            return
+
+        url = song_queue.pop(0)
+        try:
+            file_path, title = await asyncio.to_thread(download_audio, url)
+            await call_py.play(
+                chat_id,
+                MediaStream(
+                    file_path,
+                    audio_parameters=AudioQuality.HIGH,
+                    video_flags=MediaStream.Flags.IGNORE,
+                ),
+            )
+            current_chat["id"] = chat_id
+            current_chat["playing"] = True
+            current_chat["current_title"] = title
+            msg_text = (
+                f"Now Playing: {title}\n"
+                f"Queue me bache songs: {len(song_queue)}"
+            )
+            target = notify_chat_id or current_chat.get("owner_id")
+            if target:
+                try:
+                    await bot.send_message(target, msg_text, reply_markup=control_buttons())
+                except Exception:
+                    pass
+        except Exception as e:
+            err_str = str(e)
+            if "GroupCall" in err_str or "NOT_FOUND" in err_str.upper() or "VOICE_CHAT" in err_str.upper():
+                song_queue.insert(0, url)
+                current_chat["playing"] = False
+                msg_text = "Is group me abhi Live (Voice Chat) chalu nahi hai! Live start karke Play dabayein."
+            else:
+                current_chat["playing"] = False
+                msg_text = f"Play karne me error aaya: {e}"
+            target = notify_chat_id or current_chat.get("owner_id")
+            if target:
+                try:
+                    await bot.send_message(target, msg_text, reply_markup=control_buttons())
+                except Exception:
+                    pass
+
+
+async def resolve_and_join_chat(link_text: str):
+    m = re.search(r"(https?://(?:t\.me|telegram\.me)/\S+)", link_text)
+    if not m:
+        return None, None, "Sahi Telegram group/live link nahi mila."
+    raw_url = m.group(1)
+    clean_url = raw_url.split("?")[0].rstrip("/")
+
+    c_match = re.match(r"https?://(?:t\.me|telegram\.me)/c/(\d+)", clean_url)
+    if c_match:
+        chat_id = int(f"-100{c_match.group(1)}")
+        chat = await assistant.get_chat(chat_id)
+        return chat.id, chat.title, None
+
+    if "/+" in clean_url or "/joinchat/" in clean_url:
+        try:
+            chat = await assistant.join_chat(clean_url)
+            return chat.id, chat.title, None
+        except UserAlreadyParticipant:
+            chat = await assistant.get_chat(clean_url)
+            return chat.id, chat.title, None
+        except Exception as e:
+            if "INVITE_REQUEST_SENT" in str(e):
+                return None, None, "Group me join request bhej di hai, pehle admin se approve karwayein!"
+            return None, None, f"Join error: {e}"
+
+    u_match = re.match(r"https?://(?:t\.me|telegram\.me)/([A-Za-z0-9_]+)", clean_url)
+    if u_match:
+        username = u_match.group(1)
+        try:
+            chat = await assistant.join_chat(username)
+            return chat.id, chat.title, None
+        except UserAlreadyParticipant:
+            chat = await assistant.get_chat(username)
+            return chat.id, chat.title, None
+        except Exception as e:
+            return None, None, f"Join error: {e}"
+
+    return None, None, "Link samajh nahi aaya."
+
+
+if call_py:
+    @call_py.on_update()
+    async def on_vc_update(client, update):
+        name = type(update).__name__
+        if "Stream" in name and "Ended" in name:
+            chat_id = getattr(update, "chat_id", None)
+            if chat_id and chat_id == current_chat.get("id"):
+                await play_next(chat_id, notify_chat_id=current_chat.get("owner_id"))
 
 
 @bot.on_message(filters.private & filters.command("start"))
 async def start_cmd(client, message):
+    current_chat["owner_id"] = message.chat.id
     if not STRING_SESSION:
         await message.reply(
             "Bot abhi Setup Mode me hai!\n\n"
@@ -74,8 +230,12 @@ async def start_cmd(client, message):
         )
     else:
         await message.reply(
-            "Namaste! Mujhe kisi bhi YouTube song ka link bhejein.\n"
-            "Fir apne group me Live (Voice Chat) start karein, main automatically join hoke play kar dunga!"
+            "Namaste! Music Bot Ready Hai.\n\n"
+            "1. Mujhe ek ya multiple **YouTube song links** bhejein (line me add ho jayenge).\n"
+            "2. Jis group me Live chal raha ho, uska **Live link** (`t.me/...`) bhejein — bot automatically join hoke play kar dega!\n"
+            "3. Ya jis group me Bot admin hai wahan Live start karein.\n\n"
+            "Niche buttons se music control karein:",
+            reply_markup=control_buttons(),
         )
 
 
@@ -98,9 +258,8 @@ async def gen_session_start(client, message):
         }
         await msg.edit(
             "OTP aapke Telegram app par bhej diya gaya hai!\n\n"
-            "OTP aane par har number ke beech **space** lagakar aise bhejein:\n"
-            "`/code 1 2 3 4 5`\n\n"
-            "(Space lagana zaroori hai warna Telegram code block kar deta hai)"
+            "Har number ke beech **space** lagakar bhejein:\n"
+            "`/code 1 2 3 4 5`"
         )
     except Exception as e:
         await msg.edit(f"Error: {e}")
@@ -127,16 +286,13 @@ async def gen_session_code(client, message):
         await message.reply(
             "Ye raha aapka STRING_SESSION (tap karke copy karein):\n\n"
             f"`{session}`\n\n"
-            "Ab isse Render ke Environment Variables me `STRING_SESSION` naam se save kar dein!"
+            "Ab isse Render me `STRING_SESSION` naam se save kar dein!"
         )
     except SessionPasswordNeeded:
         state["need_pass"] = True
-        await message.reply(
-            "Aapke account par 2-Step Verification password laga hai.\n"
-            "Apna password aise bhejein:\n`/pass aapka_password`"
-        )
+        await message.reply("2-Step Password bhejein:\n`/pass aapka_password`")
     except Exception as e:
-        await message.reply(f"Error: {e}\nDobara try karne ke liye `/gen +91...` bhejein.")
+        await message.reply(f"Error: {e}\nDobara try ke liye `/gen +91...` bhejein.")
 
 
 @bot.on_message(filters.private & filters.command("pass"))
@@ -158,9 +314,9 @@ async def gen_session_pass(client, message):
         await temp.disconnect()
         del login_states[uid]
         await message.reply(
-            "Ye raha aapka STRING_SESSION (tap karke copy karein):\n\n"
+            "Ye raha aapka STRING_SESSION:\n\n"
             f"`{session}`\n\n"
-            "Ab isse Render ke Environment Variables me `STRING_SESSION` naam se save kar dein!"
+            "Ab isse Render me `STRING_SESSION` naam se save kar dein!"
         )
     except Exception as e:
         await message.reply(f"Galat password ya error: {e}")
@@ -173,68 +329,208 @@ async def save_cookies_doc(client, message):
         await message.reply("cookies.txt save ho gaya hai! Ab YouTube link bhej kar test karein.")
 
 
-@bot.on_message(filters.private & filters.text & ~filters.command(["start", "gen", "code", "pass"]))
-async def save_youtube_link(client, message):
+@bot.on_message(filters.command(["join"]))
+async def join_live_cmd(client, message):
+    if not assistant:
+        await message.reply("Assistant setup nahi hai!")
+        return
+    if message.chat.type.name == "PRIVATE":
+        current_chat["owner_id"] = message.chat.id
+    if len(message.command) < 2:
+        await message.reply("Use karein: `/join <group_ya_live_link>`")
+        return
+    msg = await message.reply("Group/Live join kiya ja raha hai...")
+    cid, title, err = await resolve_and_join_chat(message.text)
+    if err:
+        await msg.edit(err)
+        return
+    current_chat["id"] = cid
+    current_chat["title"] = title
+    await msg.edit(f"Group set ho gaya: **{title}**", reply_markup=control_buttons())
+    if song_queue and not current_chat["playing"]:
+        await play_next(cid, notify_chat_id=message.chat.id)
+
+
+@bot.on_message(filters.command(["skip", "next"]))
+async def skip_cmd(client, message):
+    if not call_py or not current_chat.get("id"):
+        await message.reply("Abhi koi Live active nahi hai!")
+        return
+    if not song_queue:
+        await message.reply("Queue me koi agla song nahi hai! Pehle YouTube link bhejein.")
+        return
+    await message.reply("Agla song lagaya ja raha hai...")
+    await play_next(current_chat["id"], notify_chat_id=message.chat.id)
+
+
+@bot.on_message(filters.command(["stop", "off"]))
+async def stop_cmd(client, message):
+    if not call_py:
+        return
+    cid = current_chat.get("id") or message.chat.id
+    try:
+        await call_py.leave_call(cid)
+    except Exception:
+        pass
+    current_chat["playing"] = False
+    current_chat["current_title"] = None
+    await message.reply("Music band karke Live se leave kar diya.", reply_markup=control_buttons())
+
+
+@bot.on_message(filters.command(["queue", "list"]))
+async def queue_cmd(client, message):
+    now = current_chat.get("current_title") or "Kuch nahi"
+    text = f"Abhi chal raha hai: **{now}**\n\n**Queue ({len(song_queue)} songs):**\n"
+    if not song_queue:
+        text += "Queue khali hai."
+    else:
+        for i, url in enumerate(song_queue[:15], start=1):
+            text += f"{i}. {url}\n"
+    await message.reply(text, reply_markup=control_buttons(), disable_web_page_preview=True)
+
+
+@bot.on_message(filters.command(["clear"]))
+async def clear_cmd(client, message):
+    song_queue.clear()
+    await message.reply("Queue ke saare songs clear kar diye gaye!", reply_markup=control_buttons())
+
+
+@bot.on_message(filters.command(["play", "add"]))
+async def play_or_add_cmd(client, message):
+    if not call_py:
+        await message.reply("Assistant abhi setup nahi hua hai!")
+        return
+    if message.chat.type.name == "PRIVATE":
+        current_chat["owner_id"] = message.chat.id
+    else:
+        current_chat["id"] = message.chat.id
+
+    urls = re.findall(r"(https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+)", message.text)
+    if not urls:
+        await message.reply("Use karein: `/play <youtube_link>`")
+        return
+
+    song_queue.extend(urls)
+    if current_chat.get("id") and not current_chat["playing"]:
+        await message.reply(f"{len(urls)} song add ho gaya! Play start kiya ja raha hai...")
+        await play_next(current_chat["id"], notify_chat_id=message.chat.id)
+    else:
+        await message.reply(
+            f"{len(urls)} song queue me add ho gaya! (Total queue: {len(song_queue)})",
+            reply_markup=control_buttons(),
+        )
+
+
+@bot.on_message(filters.private & filters.text & ~filters.command(["start", "gen", "code", "pass", "join", "skip", "next", "stop", "off", "queue", "list", "clear", "play", "add"]))
+async def private_links_handler(client, message):
+    current_chat["owner_id"] = message.chat.id
     if not STRING_SESSION:
         await message.reply("Pehle `/gen +91...` se STRING_SESSION bana kar Render me save karein!")
         return
 
-    match = re.search(r"(https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+)", message.text)
-    if match:
-        saved_song["url"] = match.group(1)
-        await message.reply(
-            "Song link save ho gaya hai!\n"
-            "Ab apne group me Live (Voice Chat) start kijiye, bot automatically join hoke play kar dega."
+    text = message.text
+    yt_urls = re.findall(r"(https?://(?:www\.)?(?:youtube\.com|youtu\.be)/\S+)", text)
+    tg_match = re.search(r"(https?://(?:t\.me|telegram\.me)/\S+)", text)
+
+    if yt_urls:
+        song_queue.extend(yt_urls)
+        if current_chat.get("id") and not current_chat["playing"]:
+            await message.reply(f"{len(yt_urls)} song add ho gaya! Play kiya ja raha hai...")
+            await play_next(current_chat["id"], notify_chat_id=message.chat.id)
+        else:
+            await message.reply(
+                f"{len(yt_urls)} song queue me add ho gaya! (Total queue: {len(song_queue)})\n"
+                "Ab Live link bhejein ya group me Live start karein.",
+                reply_markup=control_buttons(),
+            )
+        if not tg_match:
+            return
+
+    if tg_match:
+        msg = await message.reply("Live/Group link check karke join kiya ja raha hai...")
+        cid, title, err = await resolve_and_join_chat(text)
+        if err:
+            await msg.edit(err)
+            return
+        current_chat["id"] = cid
+        current_chat["title"] = title
+        await msg.edit(
+            f"Group join/select ho gaya: **{title}**\n"
+            f"Queue me songs: {len(song_queue)}",
+            reply_markup=control_buttons(),
         )
-    else:
-        await message.reply("Kripya sahi YouTube song ka link bhejein.")
+        if song_queue and not current_chat["playing"]:
+            await play_next(cid, notify_chat_id=message.chat.id)
+        return
+
+    await message.reply(
+        "Mujhe koi **YouTube song link** ya **Telegram Group/Live link** bhejein!",
+        reply_markup=control_buttons(),
+    )
 
 
 @bot.on_message(filters.group & filters.video_chat_started)
 async def auto_join_and_play(client, message):
     if not call_py:
         return
-    if not saved_song["url"]:
-        await message.reply(
-            "Live start ho gaya hai, lekin abhi koi song link save nahi hai. Pehle bot ko DM me link bhejein!"
-        )
+    current_chat["id"] = message.chat.id
+    current_chat["title"] = message.chat.title
+    if not song_queue:
+        await message.reply("Live start ho gaya hai, lekin queue khali hai! Bot DM me YouTube links bhejein.")
         return
 
     await asyncio.sleep(2)
-    try:
-        title = await play_in_vc(message.chat.id, saved_song["url"])
-        await message.reply(f"Live join kar liya! Playing: {title}")
-    except Exception as e:
-        await message.reply(f"Play karne me error aaya: {e}")
+    await play_next(message.chat.id, notify_chat_id=message.chat.id)
 
 
-@bot.on_message(filters.group & filters.command("play"))
-async def manual_play(client, message):
-    if not call_py:
-        await message.reply("Assistant abhi setup nahi hua hai!")
-        return
-    if len(message.command) < 2:
-        await message.reply("Use karein: `/play <youtube_link>`")
-        return
-    url = message.command[1]
-    saved_song["url"] = url
-    msg = await message.reply("Song load ho raha hai...")
-    try:
-        title = await play_in_vc(message.chat.id, url)
-        await msg.edit(f"Playing: {title}")
-    except Exception as e:
-        await msg.edit(f"Error: {e}")
+@bot.on_callback_query()
+async def handle_buttons(client, query):
+    data = query.data
+    cid = current_chat.get("id")
 
+    if data == "cb_play":
+        if not cid:
+            await query.answer("Pehle Group/Live link bhejein ya group me Live start karein!", show_alert=True)
+            return
+        if not song_queue:
+            await query.answer("Queue khali hai! Pehle YouTube song link bhejein.", show_alert=True)
+            return
+        await query.answer("Play shuru ho raha hai...")
+        await play_next(cid, notify_chat_id=query.message.chat.id)
 
-@bot.on_message(filters.group & filters.command("stop"))
-async def stop_vc(client, message):
-    if not call_py:
-        return
-    try:
-        await call_py.leave_call(message.chat.id)
-        await message.reply("Song band karke Live se leave kar diya.")
-    except Exception as e:
-        await message.reply(f"Error: {e}")
+    elif data == "cb_skip":
+        if not cid or not song_queue:
+            await query.answer("Queue me koi agla song nahi hai!", show_alert=True)
+            return
+        await query.answer("Song change ho raha hai...")
+        await play_next(cid, notify_chat_id=query.message.chat.id)
+
+    elif data == "cb_stop":
+        if cid and call_py:
+            try:
+                await call_py.leave_call(cid)
+            except Exception:
+                pass
+        current_chat["playing"] = False
+        current_chat["current_title"] = None
+        await query.answer("Music stop kar diya gaya!")
+        await query.message.reply("Music band karke Live se leave kar diya.", reply_markup=control_buttons())
+
+    elif data == "cb_queue":
+        await query.answer()
+        now = current_chat.get("current_title") or "Kuch nahi"
+        text = f"Abhi chal raha hai: **{now}**\n\n**Queue ({len(song_queue)} songs):**\n"
+        if not song_queue:
+            text += "Queue khali hai."
+        else:
+            for i, url in enumerate(song_queue[:15], start=1):
+                text += f"{i}. {url}\n"
+        await query.message.reply(text, reply_markup=control_buttons(), disable_web_page_preview=True)
+
+    elif data == "cb_clear":
+        song_queue.clear()
+        await query.answer("Queue clear ho gaya!")
+        await query.message.reply("Queue ke saare songs delete kar diye gaye.", reply_markup=control_buttons())
 
 
 async def handle_web(request):
